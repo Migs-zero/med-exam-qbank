@@ -222,12 +222,14 @@ function cardHTML(q){
     const v=q['opt_'+L.toLowerCase()], pics=oi[L]||[];
     if(v==null && !pics.length) return '';
     const ok=ans.includes(L);          // 複選（AD／ABCD 一律給分）也要標對
-    // 圖片型選項：選項本身是化學結構式／DNA 序列圖，沒有文字
-    const body = pics.length
-      ? pics.map(p=>`<img class="optimg" src="${esc(p)}" loading="lazy"
-                       alt="第${q.qnum}題選項${L}">`).join('')
-      : esc(v);
-    return `<div class="opt${ok?' correct':''}">${L}. ${body}${ok?' ✓':''}</div>`;
+    // 圖片型選項：選項本身是化學結構式／DNA 序列圖，沒有文字。
+    // ✓ 要放在字母後面——圖是 block 元素，接在圖後面會被擠到圖下方自成一行。
+    if(pics.length){
+      const imgs=pics.map(p=>`<img class="optimg" src="${esc(p)}" loading="lazy"
+                                alt="第${q.qnum}題選項${L}">`).join('');
+      return `<div class="opt${ok?' correct':''}">${L}.${ok?' ✓':''}${imgs}</div>`;
+    }
+    return `<div class="opt${ok?' correct':''}">${L}. ${esc(v)}${ok?' ✓':''}</div>`;
   }).join('');
   const blank = ['a','b','c','d'].every(k=>!(q['opt_'+k]||'').trim())
                 && !Object.keys(oi).length;
