@@ -123,7 +123,6 @@
    #ver{pointer-events:none}
  }
  /* 資料改為 fetch 外部載入後，首屏在資料到齊前用不透明蓋版擋住互動並給回饋 */
- #bkbar{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
  /* D. 測驗模式可點選項：加邊框提示可點；只在未揭曉套用，不影響讀書模式與正解樣式 */
  .opt[role=button]{cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:5px 0}
  .opt[role=button]:hover{border-color:var(--accent)}
@@ -157,6 +156,9 @@
     <button id="ov-retry" type="button" hidden>重試</button>
   </div>
 </div>
+<!-- 匯入用的檔案選擇器：備份 UI 收在側欄（由 buildFilters 產生、會被重建），
+     所以 input 放在這裡當靜態元素，事件在解析期綁一次就好。 -->
+<input id="bk-file" type="file" accept="application/json,.json" hidden>
 <header>
  <div class="htop">
    <h1>醫師國考一階 考古題庫　<span id="total" class="count"></span></h1>
@@ -174,11 +176,6 @@
 <div class="wrap">
  <aside id="filters" aria-label="篩選條件"></aside>
  <main>
-   <div id="bkbar">
-     <button id="bk-exp" type="button" title="把作答紀錄下載成備份檔">⬇ 匯出備份</button>
-     <button id="bk-imp" type="button" title="從備份檔還原作答紀錄">⬆ 匯入備份</button>
-     <input id="bk-file" type="file" accept="application/json,.json" hidden>
-   </div>
    <div class="count" id="count" aria-live="polite"></div>
    <details class="legend">
     <summary>答案標示說明（有些題目會有多個打勾，點開看）</summary>
@@ -201,10 +198,10 @@
    <div class="pager" id="pager"></div>
  </main>
 </div>
-<div id="ver" title="題數 3800">v1.9.0</div>
+<div id="ver" title="題數 3800">v1.9.1</div>
 <script>
 let QS = [];
-const APP_VERSION = '1.9.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
+const APP_VERSION = '1.9.1';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
 const TAG_ORDER = ["年份", "考次", "節", "科目", "系統", "主題"];
 const FILTER_ORDER = ["年份", "考次", "節", "科目", "系統"];
 const PAGE_SIZE = 20;
@@ -790,6 +787,23 @@ function buildFilters(){
     });
     box.appendChild(det);
   }
+
+  // ---- A. 資料備份：很少用但很重要，收在側欄最底下的摺疊區，不佔主畫面版面。
+  // 真正該備份的時機另有頁頂提醒橫幅（>30天/新增>300題/從未備份>50題）會主動跳出來帶「立即匯出備份」。
+  const bkd=document.createElement('details'); bkd.style.marginTop='12px';
+  const bks=document.createElement('summary');
+  bks.style.cssText='cursor:pointer;color:var(--accent);font-size:13px';
+  bks.textContent='資料備份（匯出／匯入）';
+  bkd.appendChild(bks);
+  const bkh=document.createElement('p'); bkh.className='prog'; bkh.style.margin='6px 0';
+  bkh.textContent='作答紀錄只存在這台裝置的瀏覽器裡。清除瀏覽資料或換裝置就會消失，建議偶爾匯出一份存起來。';
+  bkd.appendChild(bkh);
+  const bkrow=document.createElement('div');
+  bkrow.style.cssText='display:flex;gap:6px;flex-wrap:wrap;margin-top:4px';
+  bkrow.innerHTML='<button data-bkexp type="button" title="把作答紀錄下載成備份檔">⬇ 匯出備份</button>'
+    + '<button data-bkimp type="button" title="從備份檔還原作答紀錄">⬆ 匯入備份</button>';
+  bkd.appendChild(bkrow);
+  box.appendChild(bkd);
 }
 
 function matches(q, kws){
@@ -1112,8 +1126,8 @@ document.getElementById('pager').addEventListener('keydown', e=>{
 });
 
 // ---- A. 備份工具列綁定（解析期一次；DOM 為靜態元素）----
-document.getElementById('bk-exp').onclick=()=>backup.export();
-document.getElementById('bk-imp').onclick=()=>document.getElementById('bk-file').click();
+// 匯出/匯入的按鈕收在側欄「資料備份」摺疊區（buildFilters 會重建 DOM），
+// 因此不在這裡綁 id，改由下方 document 層委派處理 data-bkexp / data-bkimp。
 document.getElementById('bk-file').addEventListener('change', e=>{
   const f=e.target.files[0]; if(!f) return;
   const rd=new FileReader();
@@ -1142,6 +1156,7 @@ document.getElementById('bk-file').addEventListener('change', e=>{
 // ---- A/B 共用委派：備份提醒的「立即匯出」、匯入「還原」、封存卷「開封」與提問卡按鈕 ----
 document.addEventListener('click', e=>{
   if(e.target.closest('[data-bkexp]')){ backup.export(); return; }
+  if(e.target.closest('[data-bkimp]')){ document.getElementById('bk-file').click(); return; }
   if(e.target.closest('[data-undo]')){
     if(restoreSnapshot(LS+'autobackup')){
       loadProfiles(); loadProg(); vault.load(); quizMode=!!ls.get(pkey('quiz'));
