@@ -124,6 +124,17 @@
  }
  /* 資料改為 fetch 外部載入後，首屏在資料到齊前用不透明蓋版擋住互動並給回饋 */
  #bkbar{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+ /* D. 測驗模式可點選項：加邊框提示可點；只在未揭曉套用，不影響讀書模式與正解樣式 */
+ .opt[role=button]{cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:5px 0}
+ .opt[role=button]:hover{border-color:var(--accent)}
+ .opt[role=button]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+ /* .chosen/.you 只標「你選的」，一律中性色，絕不用 --ans/--star，與正解視覺正交（回歸#1）*/
+ .opt.chosen{background:var(--chip);border-radius:8px}
+ .you{color:var(--muted);font-size:12px}
+ /* D 信心列 / E 錯題分類列：內容不含正解 */
+ .confbar,.errbar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0;padding:8px 10px;
+   background:var(--chip);border-radius:8px}
+ .confbar .confq,.errbar .confq{font-size:13px;color:var(--chipfg);margin-right:2px}
  #overlay{position:fixed;inset:0;z-index:50;display:flex;align-items:center;
           justify-content:center;background:var(--bg)}
  #overlay[hidden]{display:none}
@@ -190,10 +201,10 @@
    <div class="pager" id="pager"></div>
  </main>
 </div>
-<div id="ver" title="題數 3800">v1.8.0</div>
+<div id="ver" title="題數 3800">v1.9.0</div>
 <script>
 let QS = [];
-const APP_VERSION = '1.8.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
+const APP_VERSION = '1.9.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
 const TAG_ORDER = ["年份", "考次", "節", "科目", "系統", "主題"];
 const FILTER_ORDER = ["年份", "考次", "節", "科目", "系統"];
 const PAGE_SIZE = 20;
@@ -201,11 +212,21 @@ const LS = 'qbank:';
 const sel = {};
 FILTER_ORDER.forEach(t=>sel[t]=new Set());
 let page = 1, statusFilter = '全部', typeFilter = '全部',
-    shuffle = false, quizMode = false, focusQid = null;
+    shuffle = false, quizMode = false, focusQid = null, errFilter = '';
 // 送分／更正題：answer 長度 >1。這類題目多半是題目本身有爭議或瑕疵，
 // 值得單獨看一輪，但原本只能碰運氣遇到。
 const isSpecial = q => (q.answer||'').length > 1;
 let revealed = new Set();
+// D. 測驗模式「已點選項、尚未揭曉」的暫存：qid → 使用者選的原始字母。與 revealed 平行，
+// 換模式/換帳號時一併清空。只存使用者自己的選擇，絕不含正解（回歸#1）。
+let picked = new Map();
+// 剛作答/標記完的 qid：暫時豁免「作答狀態/錯題類型」篩選。
+// 沒有它的話，測驗模式搭「未作答」篩選時，一選完信心這題就被自己剛寫入的狀態濾掉，
+// 答案與錯因分類完全來不及看（E 等於白做）。下一次真正的 render() 會清空豁免。
+let justAnswered = new Set();
+// E. 錯題五分類：code → 顯示名。標「答錯」後可選，寫入 prog[qid].e；側欄可篩。
+const ERR_OPTS=[['gap','完全不會'],['confuse','記錯混淆'],['reason','推不出來'],
+                ['careless','看錯題目'],['obscure','題目太偏']];
 
 // ---- 每題唯一鍵（跨重新匯出穩定，不用陣列 index）----
 const qid = q=>`${q.year}-${q.round}-${q.section}-${q.qnum}`;
@@ -245,9 +266,37 @@ function loadProfiles(){
 
 function loadProg(){
   try{ prog = JSON.parse(ls.get(pkey('prog'))||'{}'); }catch(e){ prog={}; }
+  migrateProg();   // 讀舊→原地升 v2（冪等；無 v1 條目時什麼都不做）。init/switchProfile/匯入後都走這條
 }
 const saveProg = ()=>{ if(!ls.set(pkey('prog'), JSON.stringify(prog)))
   toast('⚠ 作答未能存入（瀏覽器儲存空間可能已滿），請盡快「匯出備份」再清理空間。'); };
+
+// C. prog schema v1→v2 遷移。v1 只有 {r,f}、無時間；v2 改 append-only 事件流 h[]，
+// 讓 A 的跨裝置合併＝聯集去重，並為間隔複習(H)提供時間戳。
+// 冪等：只有偵測到「尚未 v2 且曾作答/收藏」的條目才動作、才存快照（可安全重入，不會每次載入都洗掉三份 migbackup）。
+function migrateProg(){
+  const needs=Object.values(prog).some(p=>p && p.v!==2 && (p.r||p.f));
+  if(!needs) return;
+  snapshot('mig');                 // 回歸#5：結構變更前存 migbackup（留最近三份）
+  for(const id in prog){
+    const p=prog[id]; if(!p || typeof p!=='object' || p.v===2) continue;
+    const h=[];
+    // 只有真的作答過(r 非空)才補一筆「歷史前身」，且 t=null。
+    // 為何不偽造時間戳：v1 從沒記時間，硬塞 Date.now() 會讓排程器誤判「剛複習過」而延後出題，
+    // 塞 0 又會被當成 1970 超逾期。t=null 讓排程器明確識別「有結果、無時間、從未正式複習」。
+    if(p.r==='o'||p.r==='x') h.push({t:null, r:p.r});
+    prog[id]={v:2, r:p.r||null, f:p.f?1:0, h};
+  }
+  saveProg();                      // 遷移完立刻落地，下次載入 needs=false 不再重跑
+}
+// 取得（或建立）某題的 v2 進度物件。新題直接生 v2 骨架；舊題在 loadProg 已升級，v!==2 只是防禦補強。
+function ensureEntry(id){
+  let p=prog[id];
+  if(!p){ p=prog[id]={v:2, r:null, f:0, h:[]}; }
+  else if(p.v!==2){ p.v=2; if(!Array.isArray(p.h)) p.h=[]; if(p.f==null) p.f=0; }
+  else if(!Array.isArray(p.h)) p.h=[];
+  return p;
+}
 
 function paintAcct(){
   const s=document.getElementById('acct');
@@ -261,7 +310,7 @@ function paintAcct(){
 function switchProfile(id){
   cur=id; saveProfiles(); loadProg(); vault.load();   // vault 是每帳號，換帳號必須重載
   quizMode = !!ls.get(pkey('quiz')); examMode=false;  // 切帳號離開評估模式
-  revealed.clear(); paintMode(); paintAcct(); render();
+  revealed.clear(); picked.clear(); paintMode(); paintAcct(); render();
 }
 
 function askName(dflt){
@@ -413,6 +462,23 @@ const vault = {
     if(!this.save()){ e.state='locked'; e.unlockedAt=null; toast('⚠ 開封狀態未能存檔，請重試。'); return false; }
     this.rebuild(); return true;
   },
+  // 手動上鎖：把任何一份考卷加入封存，讓使用者自己決定保留幾份給之後測驗，
+  // 不必受「自動鎖最新兩年」的限制。已開封過的可以再鎖回去，但 seen/contaminated 誠實保留、
+  // unlockedAt 也不清掉——重新上鎖不等於沒看過，介面仍會提示「已看過 N 題」。
+  lock(paper){
+    let e=this.entry(paper); const isNew=!e, prevState=e? e.state : null;
+    const n=this.answeredCount(paper);
+    if(!e){ e={paper, state:'locked', unlockedAt:null, usedAt:null, seen:n, contaminated:n>10};
+            this.list.push(e); }
+    else { e.state='locked'; e.seen=n; e.contaminated=n>10; }
+    if(!this.save()){
+      // 存檔失敗必須回滾（比照 unlock）：否則記憶體是 locked、storage 不是，
+      // 之後任何一次 save 都會把這個「幽靈鎖」補寫成真，使用者在毫不知情下被鎖住整份考卷。
+      if(isNew) this.list.pop(); else e.state=prevState;
+      toast('⚠ 上鎖狀態未能存檔，請重試。'); return false;
+    }
+    this.rebuild(); return true;
+  },
   save(){ return ls.set(pkey('vault'), JSON.stringify(this.list)); },
   // 側欄⑤：某年份是否「整年皆封存」（該年所有 paper 都 locked 才標 🔒）。
   yearFullyLocked(yearTag){
@@ -467,7 +533,15 @@ const backup = {
   upgrade(d){
     d.schema=d.schema||1;
     for(const id in (d.data||{})){ const x=d.data[id];
-      x.prog=x.prog||{}; x.vault=x.vault||[]; x.meta=x.meta||{}; x.quiz=x.quiz||''; }
+      x.prog=x.prog||{}; x.vault=x.vault||[]; x.meta=x.meta||{}; x.quiz=x.quiz||'';
+      // 匯入的 v1 prog 走與 migrateProg 完全相同的規則升 v2（規格 A：匯入必須走同一條升級路徑）。
+      // 不做的話，跨裝置合併時對方那台的作答結果會被靜默丟掉、也不會留下 t=null 的歷史前身。
+      for(const qk in x.prog){ const p=x.prog[qk];
+        if(!p || typeof p!=='object' || p.v===2) continue;
+        const h=[]; if(p.r==='o'||p.r==='x') h.push({t:null, r:p.r});
+        x.prog[qk]={v:2, r:p.r||null, f:p.f?1:0, h};
+      }
+    }
     return d;
   },
   summarize(d){
@@ -527,14 +601,25 @@ const backup = {
   // 逐 qid 合併。現況 prog 是 v1 {r,f}（無 h[]）→ 安全退化；C 完成後任一邊有 h 走時間戳聯集。
   mergeEntry(x, y){
     if(!x) return y||null; if(!y) return x;
-    if(Array.isArray(x.h) || Array.isArray(y.h)){          // ── C 的 v2 升級點 ──
-      const all=[...(x.h||[]),...(y.h||[])], seen=new Set();
-      const h=all.filter(e=>{ const kk=e.t+'|'+(e.r||'')+'|'+(e.c==null?'':e.c);
+    if(Array.isArray(x.h) || Array.isArray(y.h)){          // ── v2 事件流聯集 ──
+      // 只有一邊是 v2 時，先把 v1 那邊用與 migrateProg 相同的規則正規化成 [{t:null,r}]，
+      // 否則對方的作答結果整個被丟掉（過渡期另一台還沒開過新版就匯出就會踩到）。
+      const norm = e => Array.isArray(e.h) ? e
+        : {v:2, r:e.r||null, f:e.f?1:0, e:e.e, n:e.n, s:e.s,
+           h:(e.r==='o'||e.r==='x')? [{t:null, r:e.r}] : []};
+      const X=norm(x), Y=norm(y);
+      const all=[...X.h,...Y.h], seen=new Set();
+      // 去重 key 含 p（實際選項）：p 是錯誤模式分析與 G 的原始資料，少了它同 t 不同 p 會被誤併。
+      const h=all.filter(e=>{ const kk=e.t+'|'+(e.r||'')+'|'+(e.c==null?'':e.c)+'|'+(e.p||'');
         return seen.has(kk)?false:(seen.add(kk),true); }).sort((a,b)=>(a.t||0)-(b.t||0));
       const last=h[h.length-1]||{};
-      const o={v:2, h, f:(x.f||y.f)?1:0, r:last.r||x.r||y.r||null};
-      if(x.n||y.n) o.n=(x.n&&y.n&&x.n!==y.n)? (x.n+'\n\n---（匯入合併）---\n'+y.n) : (x.n||y.n);
-      const ee=x.e||y.e; if(ee) o.e=ee; const ss=x.s||y.s; if(ss) o.s=ss;
+      const o={v:2, h, f:(X.f||Y.f)?1:0, r:last.r||X.r||Y.r||null};
+      if(X.n||Y.n) o.n=(X.n&&Y.n&&X.n!==Y.n)? (X.n+'\n\n---（匯入合併）---\n'+Y.n) : (X.n||Y.n);
+      // e/s 取「h 最後時間戳較新」那一邊（規格要求），而非本機優先——否則舊的錯因分類會蓋掉新的。
+      const lastT=a=>{ const z=(a&&a.length)? a[a.length-1] : null; return z? (z.t||0) : 0; };
+      const xNew = lastT(X.h) >= lastT(Y.h);
+      const ee = xNew ? (X.e||Y.e) : (Y.e||X.e); if(ee) o.e=ee;
+      const ss = xNew ? (X.s||Y.s) : (Y.s||X.s); if(ss) o.s=ss;
       return o;
     }
     // v1 安全退化：f 聯集、r 取非空（衝突時保留本機 x）。
@@ -580,7 +665,7 @@ function buildFilters(){
     items.forEach(onmake);
   };
 
-  mk('作答狀態', ['全部','未作答','答錯','已收藏'], v=>{
+  mk('作答狀態', ['全部','未作答','答錯','已收藏','猜對的'], v=>{
     const id='st-'+(n++);
     const lab=document.createElement('label'); lab.className='f'; lab.htmlFor=id;
     const rb=document.createElement('input'); rb.type='radio'; rb.name='status'; rb.id=id;
@@ -597,6 +682,17 @@ function buildFilters(){
     const rb=document.createElement('input'); rb.type='radio'; rb.name='qtype'; rb.id=id;
     rb.checked=(v===typeFilter);
     rb.onchange=()=>{typeFilter=v; focusQid=null; page=1; render();};
+    lab.appendChild(rb); lab.appendChild(document.createTextNode(v)); box.appendChild(lab);
+  });
+
+  // E. 錯題類型：只對已標「答錯」的題生效，方便集中處理同一類病因（如所有混淆型一起做對照表）。
+  mk('錯題類型', ['全部', ...ERR_OPTS.map(o=>o[1])], v=>{
+    const id='ec-'+(n++);
+    const lab=document.createElement('label'); lab.className='f'; lab.htmlFor=id;
+    const rb=document.createElement('input'); rb.type='radio'; rb.name='errclass'; rb.id=id;
+    const found=ERR_OPTS.find(o=>o[1]===v); const code=found?found[0]:'';
+    rb.checked=(code===errFilter);
+    rb.onchange=()=>{errFilter=code; focusQid=null; page=1; render();};
     lab.appendChild(rb); lab.appendChild(document.createTextNode(v)); box.appendChild(lab);
   });
 
@@ -636,7 +732,7 @@ function buildFilters(){
   b.style.marginTop='12px';
   b.onclick=()=>{
     FILTER_ORDER.forEach(t=>sel[t].clear());
-    statusFilter='全部'; typeFilter='全部'; shuffle=false; focusQid=null;
+    statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
     document.getElementById('search').value='';
     buildFilters(); page=1; render();
   };
@@ -647,14 +743,18 @@ function buildFilters(){
   vault.list.slice().sort((a,z)=> a.paper<z.paper?1:-1).forEach(ent=>{
     const row=document.createElement('div');
     row.style.cssText='font-size:13px;padding:6px 0;border-top:1px solid var(--line)';
+    // unlockedAt 有值＝這份曾經被開封過。重新上鎖不等於沒看過（可能整份看完卻沒標記，
+    // answeredCount 也抓不到），一定要跟從未開封的卷區分，否則就是封存機制要防的自欺。
     const tag = ent.state==='unlocked' ? '<span class="prog">已開封</span>'
+      : ent.unlockedAt ? `<span class="prog">🔒 已重新上鎖（曾開封，已答 ${ent.seen} 題）</span>`
       : ent.contaminated ? `<span class="prog">🔒 已看過 ${ent.seen} 題，不建議當模擬考</span>`
       : '<span class="prog">🔒 封存中</span>';
     row.innerHTML=`${esc(ent.paper)}　${tag}`;
-    if(ent.state==='locked'){
-      const ub=document.createElement('button'); ub.type='button'; ub.textContent='開封';
-      ub.style.marginLeft='6px'; ub.dataset.vunlock=ent.paper; row.appendChild(ub);
-    }
+    const bt=document.createElement('button'); bt.type='button'; bt.style.marginLeft='6px';
+    // 鎖著的可開封（不可逆、要二次確認）；已開封的可重新上鎖（保留給之後測驗）。
+    if(ent.state==='locked'){ bt.textContent='開封'; bt.dataset.vunlock=ent.paper; }
+    else { bt.textContent='重新上鎖'; bt.dataset.vlock=ent.paper; }
+    row.appendChild(bt);
     box.appendChild(row);
   });
   if(vault.list.length){
@@ -665,6 +765,30 @@ function buildFilters(){
   }else{
     const pnone=document.createElement('p'); pnone.className='prog'; pnone.textContent='（目前沒有封存卷）';
     box.appendChild(pnone);
+  }
+  // 手動上鎖：自動封存只鎖最新兩年，但使用者可能想多留幾份給之後測驗。
+  // 這裡列出尚未納入封存的考卷，可自行上鎖（用 <details> 收起，避免側欄被 19 份撐長）。
+  const rest=vault.papersAll().filter(pp=>!vault.entry(pp));
+  if(rest.length){
+    const det=document.createElement('details'); det.style.marginTop='8px';
+    const sm=document.createElement('summary');
+    sm.style.cssText='cursor:pointer;color:var(--accent);font-size:13px';
+    sm.textContent=`手動上鎖其他考卷（可鎖 ${rest.length} 份）`;
+    det.appendChild(sm);
+    const hint=document.createElement('p'); hint.className='prog'; hint.style.margin='6px 0';
+    hint.textContent='鎖起來的考卷不會出現在刷題、搜尋與隨機出題中，留給之後測驗用。';
+    det.appendChild(hint);
+    rest.forEach(pp=>{
+      const row=document.createElement('div');
+      row.style.cssText='font-size:13px;padding:5px 0;display:flex;align-items:center;gap:6px';
+      const nAns=vault.answeredCount(pp);
+      row.innerHTML=`<span style="flex:1">${esc(pp)}`
+        + (nAns? ` <span class="prog">已答 ${nAns} 題</span>`:'') + `</span>`;
+      const lb=document.createElement('button'); lb.type='button'; lb.textContent='上鎖';
+      lb.dataset.vlock=pp; row.appendChild(lb);
+      det.appendChild(row);
+    });
+    box.appendChild(det);
   }
 }
 
@@ -680,9 +804,22 @@ function matches(q, kws){
     }
   }
   const p = prog[qid(q)];
-  if(statusFilter==='未作答' && p && p.r) return false;
-  if(statusFilter==='答錯'   && !(p && p.r==='x')) return false;
-  if(statusFilter==='已收藏' && !(p && p.f)) return false;
+  // 剛作答完的題暫時豁免狀態/錯題篩選（見 justAnswered 宣告處說明）。
+  if(!justAnswered.has(qid(q))){
+    if(statusFilter==='未作答' && p && p.r) return false;
+    if(statusFilter==='答錯'   && !(p && p.r==='x')) return false;
+    if(statusFilter==='已收藏' && !(p && p.f)) return false;
+    // D 驗收：猜對的題＝r='o' 且「最後一筆有信心的事件」c=0（真實狀態與答錯相同，靠此揪出）。
+    // 取最後一筆「有 c」的事件而非單純末筆：揭曉後又手動按一次答對會 append 無 c 的事件，
+    // 用末筆會讓這題莫名從清單消失。
+    if(statusFilter==='猜對的'){
+      const hs=(p&&p.h)||[]; let lc=null;
+      for(let i=hs.length-1;i>=0;i--){ if(hs[i].c!=null){ lc=hs[i]; break; } }
+      if(!(p && p.r==='o' && lc && lc.c===0)) return false;
+    }
+    // E 錯題類型：需已標答錯且分類相符。
+    if(errFilter && !(p && p.r==='x' && p.e===errFilter)) return false;
+  }
   if(typeFilter==='送分／更正題' && !isSpecial(q)) return false;
   if(typeFilter==='一律給分題'  && (q.answer||'').length!==4) return false;
   // 空白分詞 AND：使用者習慣打「糖尿病 腎病變」。舊版把空白當字面字元，
@@ -709,43 +846,49 @@ function seeded(arr){
   }).sort((a,b)=>a[0]-b[0]).map(x=>x[1]);
 }
 
+// D/G. 選項渲染抽成純函式：送分題三級呈現、圖片選項、答案隔離全集中在此，
+// 未來 G(選項隨機化) 也只改這裡。三個正解判斷全部 && show —— 未揭曉一律 false，
+// correct/alsopass/tick 不進 DOM（回歸#1 命脈，單讀此函式即可證明）。
+// pick＝使用者選的原始字母，只標「你選的」(.chosen/.you 用中性色)，與正解正交、絕不含正解。
+function optionsHTML(q, show, pick){
+  const ans=q.answer||''; let raw=q.answer_raw||''; if(!ans.includes(raw)) raw='';
+  const allPass=ans.length===4, oi=q.opt_images||{};
+  const clickable = quizMode && !show;   // 測驗模式未揭曉才可點作答
+  return ['A','B','C','D'].map(L=>{
+    const v=q['opt_'+L.toLowerCase()], pics=oi[L]||[];
+    if(v==null && !pics.length) return '';
+    const isOrig = show && allPass && raw.includes(L);
+    const isRaw  = show && !allPass && (raw? raw.includes(L) : ans.includes(L));
+    const isAlso = show && !allPass && !isRaw && ans.includes(L);
+    const cls = (isRaw?' correct':((isAlso||isOrig)?' alsopass':'')) + (pick===L?' chosen':'');
+    const tick = isRaw ? '<span class="tick"> ✓</span>'
+               : isAlso? '<span class="tick also"> ✓亦給分</span>'
+               : isOrig? '<span class="tick also"> ◦原公告答案</span>' : '';
+    const you = (pick===L) ? '<span class="you"> ←你選的</span>' : '';
+    const attr = clickable ? ` role="button" tabindex="0" data-opt="${L}"` : '';
+    if(pics.length){
+      const imgs=pics.map(p=>`<img class="optimg" src="${esc(p)}" loading="lazy"
+                                alt="第${q.qnum}題選項${L}">`).join('');
+      return `<div class="opt${cls}"${attr}>${L}.${tick}${you}${imgs}</div>`;
+    }
+    return `<div class="opt${cls}"${attr}>${L}. ${esc(v)}${tick}${you}</div>`;
+  }).join('');
+}
+
 function cardHTML(q){
   const id=qid(q), p=prog[id]||{}, ans=q.answer||'';
   const show = !quizMode || revealed.has(id);
-  // 醫師國考一階全部是四選一單選。answer 長度 >1 一律代表「事後更正／送分」，
-  // 不是複選題。answer_raw 是考選部原始標準答案，要據此分成兩級呈現，
-  // 否則使用者會把更正加給分的錯誤選項當成正解背下去。
-  let raw = q.answer_raw||'';
-  if(!ans.includes(raw)) raw='';        // 更正把原答案整個換掉時，沒有「原正解」可標
+  let raw = q.answer_raw||''; if(!ans.includes(raw)) raw='';
   const allPass = ans.length===4;
   const also = [...ans].filter(L=>!raw.includes(L));
   const corrected = !allPass && raw && also.length;
   const oi=q.opt_images||{};
-  const opts=['A','B','C','D'].map(L=>{
-    const v=q['opt_'+L.toLowerCase()], pics=oi[L]||[];
-    if(v==null && !pics.length) return '';
-    // 測驗模式未揭曉時，正解資訊完全不輸出到 DOM（不是只靠 CSS 藏），
-    // 否則開 DevTools 或存檔就能直接看到答案，「測驗模式」的保證不成立。
-    // 一律給分題沒有「該背的答案」（通常是題目本身有瑕疵才會全部給分），
-    // 原公告答案只是參考資訊，不能給它一般正解的綠色粗體——否則視覺上
-    // 和普通單選題的正解一模一樣，快速掃過會誤以為「這題答案是 A」。
-    const isOrig = show && allPass && raw.includes(L);
-    const isRaw  = show && !allPass && (raw? raw.includes(L) : ans.includes(L));
-    const isAlso = show && !allPass && !isRaw && ans.includes(L);
-    const cls = isRaw?' correct':((isAlso||isOrig)?' alsopass':'');
-    // 圖片型選項：選項本身是化學結構式／DNA 序列圖，沒有文字。
-    // ✓ 要放在字母後面——圖是 block 元素，接在圖後面會被擠到圖下方自成一行。
-    // ✓ 必須包在 .tick 裡：它跟綠色一樣要受測驗模式控制。
-    const tick = isRaw ? '<span class="tick"> ✓</span>'
-               : isAlso? '<span class="tick also"> ✓亦給分</span>'
-               : isOrig? '<span class="tick also"> ◦原公告答案</span>' : '';
-    if(pics.length){
-      const imgs=pics.map(p=>`<img class="optimg" src="${esc(p)}" loading="lazy"
-                                alt="第${q.qnum}題選項${L}">`).join('');
-      return `<div class="opt${cls}">${L}.${tick}${imgs}</div>`;
-    }
-    return `<div class="opt${cls}">${L}. ${esc(v)}${tick}</div>`;
-  }).join('');
+  // D. 待信心狀態：測驗模式已點選項、尚未揭曉。此時渲染信心三選一（正解仍不進 DOM）。
+  const awaiting = quizMode && picked.has(id) && !revealed.has(id);
+  // 使用者選的原始字母：待信心取 picked、已揭曉取 h 末筆 p（供標「你選的」）。
+  const lastH = (p.h&&p.h.length)? p.h[p.h.length-1] : null;
+  const pick = awaiting ? picked.get(id) : (show && lastH ? lastH.p : null);
+  const opts = optionsHTML(q, show, pick);
   const ansText = !show ? ''
     : allPass ? `<span class="allpass">本題一律給分</span>　四個選項均得分，無標準答案可背`
                 + (raw?`<br><span class="sub">（原公告答案為 ${esc(raw)}，本題後經更正為一律給分，僅供參考）</span>`:'')
@@ -755,31 +898,51 @@ function cardHTML(q){
                 && !Object.keys(oi).length;
   const warn = blank && !(q.images||[]).length
     ? `<div class="empty" style="padding:10px;margin:8px 0">⚠ 本題選項未能自 PDF 擷取，請對照原卷</div>` : '';
-  // 包一層連結：組織切片／心電圖在手機上被壓到 325px 寬，判讀不了，
-  // 要能點開看原圖。target=_blank 比自製 lightbox 可靠（可縮放、可存檔）。
   const imgs=(q.images||[]).map((p2,i)=>
     `<a href="${esc(p2)}" target="_blank" rel="noopener" title="點擊看原圖">
        <img src="${esc(p2)}" loading="lazy" alt="第${q.qnum}題附圖${i+1}"></a>`).join('');
-  const chips=TAG_ORDER.flatMap(t=>(q.tags&&q.tags[t]||[])
+  // 回歸#1：主題標籤是自動抽取的，內容經常就是正解本身（實測 3483 題單答案題中 1072 題、
+  // 30.8% 的主題 chip 直接含正解選項文字，例：正解「中大腦動脈」→ chip「豆狀核中大腦動脈深部分支」）。
+  // 這是肉眼可見的洩漏，未揭曉時必須連它一起藏，否則答案就擺在選項下方，D 收到的信心資料全被污染。
+  // 年份/考次/節/科目/系統 是粗分類、不洩漏答案，一律顯示。
+  const chips=TAG_ORDER.filter(t=>show||t!=='主題').flatMap(t=>(q.tags&&q.tags[t]||[])
     .map(v=>`<span class="chip">${esc(v)}</span>`)).join('');
-  return `<div class="q${show?' reveal':''}" data-id="${esc(id)}">
+  // D. 信心三選一：只在待信心狀態渲染，只含「你選的字母＋三顆鈕」，無任何正解（回歸#1）。
+  const confBar = awaiting
+    ? `<div class="confbar"><span class="confq">你選了 ${esc(picked.get(id))}，有多少把握？</span>`
+      + `<button data-conf="2" type="button">確定</button>`
+      + `<button data-conf="1" type="button">猶豫</button>`
+      + `<button data-conf="0" type="button">用猜的</button></div>`
+    : '';
+  // E. 錯題五分類：已揭曉且答錯才顯示（讀書手動標錯 / 測驗判錯皆適用），可改可清。
+  const errBar = (show && p.r==='x')
+    ? `<div class="errbar"><span class="confq">這題為什麼錯？</span>`
+      + ERR_OPTS.map(([k,l])=>`<button data-err="${k}" type="button"${p.e===k?' class="on"':''}>${l}</button>`).join('')
+      + `<button data-err="" type="button">清除</button></div>`
+    : '';
+  // 作答控制區依狀態切換：測驗未揭曉主要靠點選項作答，只留偷看/收藏；已揭曉或讀書模式沿用手動按鈕。
+  const actsInner = awaiting
+    ? `<button class="fav${p.f?' on':''}" data-act="f">★ 收藏</button>
+       <button data-act="link">複製本題連結</button>`
+    : `${quizMode&&!show?`<button data-act="show">顯示答案（放棄作答）</button>`:''}
+      ${((!quizMode||show) && !allPass)?`<button class="ox o${p.r==='o'?' on':''}" data-act="o">答對</button>
+      <button class="ox x${p.r==='x'?' on':''}" data-act="x">答錯</button>`:''}
+      <button class="fav${p.f?' on':''}" data-act="f">★ 收藏</button>
+      <button data-act="link">複製本題連結</button>`;
+  return `<div class="q${show?' reveal':''}${awaiting?' awaiting':''}" data-id="${esc(id)}">
     <div class="meta"><span>${q.year}年${q.round}・${q.section}・第${q.qnum}題</span>
       ${p.r==='o'?'<span style="color:var(--ans)">已答對</span>':''}
       ${p.r==='x'?'<span style="color:var(--wrong)">答錯</span>':''}
       ${p.f?'<span style="color:var(--star)">★收藏</span>':''}</div>
     <div class="stem">${esc(q.stem)}</div>${warn}${imgs}${opts}
-    <div class="ans">${ansText}</div>
-    <div class="acts">
-      ${quizMode&&!show?`<button data-act="show">顯示答案</button>`:''}
-      <button class="ox o${p.r==='o'?' on':''}" data-act="o">答對</button>
-      <button class="ox x${p.r==='x'?' on':''}" data-act="x">答錯</button>
-      <button class="fav${p.f?' on':''}" data-act="f">★ 收藏</button>
-      <button data-act="link">複製本題連結</button>
-    </div>
+    <div class="ans">${ansText}</div>${confBar}${errBar}
+    <div class="acts">${actsInner}</div>
     <div>${chips}</div></div>`;
 }
 
 function render(){
+  // 真正的重繪（翻頁/改篩選/搜尋/切模式）才清掉「剛作答」豁免，讓已作答的題這時才離開清單。
+  justAnswered.clear();
   // B 旁路③：#qid= 指向封存題 → 不揭露題幹，改問是否開封整份。
   if(focusQid && !examMode){
     const fq=QS.find(x=>qid(x)===focusQid);
@@ -828,11 +991,19 @@ function render(){
 function paintProg(){
   // B 旁路④：分母/分子都排除封存題，否則封存的數百題永遠答不到、進度到不了 100%；
   // contaminated 帳號的封存題殘留紀錄也不計入（不灌水進度）。
-  const vis=new Set(); QS.forEach(q=>{ if(!vault.isLocked(q)) vis.add(qid(q)); });
-  const done=Object.keys(prog).filter(id=>prog[id]&&prog[id].r && vis.has(id)).length;
-  const wrong=Object.keys(prog).filter(id=>prog[id]&&prog[id].r==='x' && vis.has(id)).length;
+  // visAll＝可瀏覽題（頂部「共 N 題」用）；scored＝納入正確率/進度的題。
+  // 一律給分題沒有標準答案、作答時刻意不寫 r，若留在分母裡進度永遠到不了 100%
+  // （與 B 旁路④ 修掉的是同一類問題）。
+  const visAll=new Set(), scored=new Set();
+  QS.forEach(q=>{ if(vault.isLocked(q)) return; const k=qid(q); visAll.add(k);
+    if((q.answer||'').length!==4) scored.add(k); });
+  const done=Object.keys(prog).filter(id=>prog[id]&&prog[id].r && scored.has(id)).length;
+  const wrong=Object.keys(prog).filter(id=>prog[id]&&prog[id].r==='x' && scored.has(id)).length;
   const me=(profiles.find(p=>p.id===cur)||{}).name||'';
-  document.getElementById('prog').textContent=`${me}：已作答 ${done}／${vis.size}　答錯 ${wrong}`;
+  document.getElementById('prog').textContent=`${me}：已作答 ${done}／${scored.size}　答錯 ${wrong}`;
+  // 頂部總題數也要跟著封存狀態走：上鎖/開封後 render 會呼叫這裡，
+  // 否則 #total 只在 init 設過一次，鎖了考卷數字卻不動（會讓人以為沒生效）。
+  document.getElementById('total').textContent=`共 ${visAll.size} 題`;
 }
 
 // 只重畫單一張卡片。整份 render() 會重寫 list.innerHTML，把焦點丟回 <body>，
@@ -846,7 +1017,52 @@ function repaintCard(id){
 }
 
 // ---- 事件委派：卡片與分頁 ----
+// D. 測驗模式選信心後：系統判對錯（非自評，消除自欺）、append h、揭曉。
+function finalizeAnswer(id, c){
+  const q=QS.find(x=>qid(x)===id); if(!q) return;
+  const L=picked.get(id); if(!L) return;
+  const ans=q.answer||'', allPass=ans.length===4;
+  const p=ensureEntry(id);
+  if(allPass){
+    // 一律給分題：無標準答案 → 不寫頂層 r（不納正確率/排程），只記 h 保留「選了什麼」；
+    // 不記 c，才不會誤入「猜對的」清單。
+    p.h.push({t:Date.now(), p:L});
+  }else{
+    const r = ans.includes(L) ? 'o' : 'x';   // 系統判：ans 含該字母即對（送分題任一加列選項算對）
+    p.r=r;
+    p.h.push({t:Date.now(), r, c, p:L});      // 事件流 t/r/c/實際選項 齊全
+  }
+  saveProg();
+  revealed.add(id); picked.delete(id);        // 判完才揭曉：正解此刻才進 DOM
+  // 關鍵：這裡絕不可 render()。測驗模式常搭「未作答」篩選，一 render 這題就被自己剛寫入的
+  // 狀態濾掉，使用者根本看不到答案與錯因分類。改為加入豁免＋只重畫這張卡。
+  justAnswered.add(id);
+  const nc=repaintCard(id); paintProg();
+  if(nc){ const b=nc.querySelector('.errbar button, button[data-act]'); if(b) b.focus(); }
+}
+
 document.getElementById('list').addEventListener('click', e=>{
+  // D. 點選項（測驗模式未揭曉）：記下選擇。一律給分題不問信心直接揭曉；其餘重畫成「待信心」。
+  const optEl=e.target.closest('.opt[data-opt]');
+  if(optEl){
+    const c0=optEl.closest('.q'), id0=c0.dataset.id, q0=QS.find(x=>qid(x)===id0);
+    picked.set(id0, optEl.dataset.opt);
+    if(q0 && (q0.answer||'').length===4){ finalizeAnswer(id0, null); return; }
+    repaintCard(id0);
+    const cb=document.querySelector('.q[data-id="'+CSS.escape(id0)+'"] .confbar button');
+    if(cb) cb.focus();
+    return;
+  }
+  // D. 選信心 → 判對錯、記 h、揭曉。
+  const cf=e.target.closest('button[data-conf]');
+  if(cf){ finalizeAnswer(cf.closest('.q').dataset.id, +cf.dataset.conf); return; }
+  // E. 錯題分類（可清除）。
+  const ek=e.target.closest('button[data-err]');
+  if(ek){ const id2=ek.closest('.q').dataset.id, p2=prog[id2];
+    if(p2){ if(ek.dataset.err) p2.e=ek.dataset.err; else delete p2.e; saveProg(); }
+    if(errFilter) render(); else repaintCard(id2);
+    return; }
+
   const btn=e.target.closest('button[data-act]'); if(!btn) return;
   const card=btn.closest('.q'), id=card.dataset.id, act=btn.dataset.act;
   if(act==='link'){
@@ -859,18 +1075,29 @@ document.getElementById('list').addEventListener('click', e=>{
     // 測驗模式下正解根本沒進 DOM，所以不能只加 class，必須重畫這張卡
     revealed.add(id);
   }else{
-    const p=prog[id]||(prog[id]={});
-    if(act==='f') p.f = p.f?0:1;
-    else p.r = (p.r===act)?null:act;
-    if(!p.r && !p.f) delete prog[id];
+    const p=ensureEntry(id);
+    if(act==='f'){ p.f = p.f?0:1; }
+    else{
+      const prev=p.r; p.r=(prev===act)?null:act;
+      // 只有「設成 o/x」才算一次作答事件 → append h（讀書/手動標記無 c/p）。toggle off 不記。
+      if(p.r) p.h.push({t:Date.now(), r:p.r});
+    }
+    // append-only：只有 r/f/h 全空才刪，避免 toggle off 抹掉永久歷史（C 的鐵則）。
+    if(!p.r && !p.f && !(p.h&&p.h.length)) delete prog[id];
     saveProg();
   }
-  // 作答狀態篩選開著時，這一題可能已不該留在清單裡 → 只能整份重繪
-  if(act!=='show' && statusFilter!=='全部'){ render(); return; }
+  // 同上：剛標記的題先豁免篩選、只重畫這張卡，讓使用者看得完答案與錯因分類。
+  if(act!=='show') justAnswered.add(id);
   const nc=repaintCard(id);
   paintProg();
   if(nc){ const nb=nc.querySelector('button[data-act="'+(act==='show'?'o':act)+'"]');
           if(nb) nb.focus(); }
+});
+// D. 可點選項的鍵盤操作（Enter/Space 等同點擊）。
+document.getElementById('list').addEventListener('keydown', e=>{
+  if(e.key!=='Enter' && e.key!==' ') return;
+  const o=e.target.closest && e.target.closest('.opt[data-opt]');
+  if(o){ e.preventDefault(); o.click(); }
 });
 document.getElementById('pager').addEventListener('click', e=>{
   const b=e.target.closest('button[data-p]'); if(!b||b.disabled) return;
@@ -902,6 +1129,7 @@ document.getElementById('bk-file').addEventListener('change', e=>{
     if(!merge){ if(!confirm('確定要「取代」嗎？目前所有帳號的作答資料會被備份內容覆蓋。')) return; mode='replace'; }
     if(backup.apply(r.data, mode)){
       loadProfiles(); loadProg(); vault.load(); quizMode=!!ls.get(pkey('quiz'));
+      revealed.clear(); picked.clear(); justAnswered.clear();   // 匯入/還原後不可殘留上一份資料的作答狀態
       paintAcct(); paintMode(); buildFilters(); render();
       banner('undo-import', `匯入完成（${mode==='merge'?'合併':'取代'}）。若這不是你要的，可 `
         +`<button data-undo type="button">還原匯入前狀態</button>`);
@@ -917,6 +1145,7 @@ document.addEventListener('click', e=>{
   if(e.target.closest('[data-undo]')){
     if(restoreSnapshot(LS+'autobackup')){
       loadProfiles(); loadProg(); vault.load(); quizMode=!!ls.get(pkey('quiz'));
+      revealed.clear(); picked.clear(); justAnswered.clear();   // 匯入/還原後不可殘留上一份資料的作答狀態
       paintAcct(); paintMode(); buildFilters(); render();
       const b=document.getElementById('bn-undo-import'); if(b) b.remove();
       toast('已還原到匯入前的狀態。');
@@ -924,6 +1153,18 @@ document.addEventListener('click', e=>{
     return;
   }
   if(e.target.closest('[data-clearfocus]')){ focusQid=null; page=1; render(); return; }
+  // B. 手動上鎖（安全、可還原，不需確認）：把考卷收回封存，保留給之後測驗。
+  const lk=e.target.closest('[data-vlock]');
+  if(lk){
+    const paper=lk.dataset.vlock;
+    if(vault.lock(paper)){
+      // 上鎖後若該年整年已封存，把側欄殘留的年份勾選一併清掉：
+      // 否則 checkbox 變 disabled 但 sel 還留著，畫面直接「符合 0 題」而看不出原因。
+      [...sel['年份']].forEach(y=>{ if(vault.yearFullyLocked(y)) sel['年份'].delete(y); });
+      focusQid=null; buildFilters(); render();
+      toast(`已把「${paper}」上鎖，之後刷題不會再出現，留給你測驗用。`); }
+    return;
+  }
   const uk=e.target.closest('[data-vunlock]');
   if(uk){
     const paper=uk.dataset.vunlock, ent=vault.entry(paper);
@@ -950,7 +1191,7 @@ document.getElementById('search').addEventListener('input',()=>{
 const modeBtn=document.getElementById('mode');
 function paintMode(){ modeBtn.textContent = quizMode?'測驗模式':'讀書模式';
   modeBtn.classList.toggle('on', quizMode); }
-modeBtn.onclick=()=>{ quizMode=!quizMode; revealed.clear();
+modeBtn.onclick=()=>{ quizMode=!quizMode; revealed.clear(); picked.clear();
   ls.set(pkey('quiz'), quizMode?'1':'');
   paintMode(); render(); };
 
@@ -967,6 +1208,7 @@ function paintFiltBtn(){
   if(statusFilter!=='全部') n++;
   if(typeFilter!=='全部') n++;
   if(shuffle) n++;
+  if(errFilter) n++;
   filtBtn.textContent = n? `☰ 篩選 (${n})` : '☰ 篩選';
   filtBtn.classList.toggle('on', n>0);
 }
@@ -1002,6 +1244,7 @@ function syncURL(){
     if(kw) p.set('kw', kw);
     if(statusFilter!=='全部') p.set('st', statusFilter);
     if(typeFilter!=='全部') p.set('ty', typeFilter);
+    if(errFilter) p.set('ec', errFilter);
     if(shuffle) p.set('sh', shuffleSeed);   // 帶 seed，分享出去的隨機順序才重現得了
     if(page>1) p.set('p', page);
   }
@@ -1016,8 +1259,8 @@ window.addEventListener('hashchange',()=>{
   if(!QS.length) return;                    // 資料未到前的 hash 事件略過，載入後 init 會自癒
   FILTER_ORDER.forEach(t=>sel[t].clear());
   document.getElementById('search').value='';
-  statusFilter='全部'; typeFilter='全部'; shuffle=false; focusQid=null;
-  page=1; revealed.clear();
+  statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
+  page=1; revealed.clear(); picked.clear();
   loadURL(); buildFilters(); render();
 });
 function loadURL(){
@@ -1028,6 +1271,8 @@ function loadURL(){
   if(p.get('kw')) document.getElementById('search').value=p.get('kw');
   if(p.get('st')) statusFilter=p.get('st');
   if(p.get('ty')) typeFilter=p.get('ty');
+  // 白名單：#ec=亂值 會濾出 0 筆、且側欄連「全部」都不會選中，使用者完全看不出原因。
+  if(p.get('ec')){ const v=p.get('ec'); errFilter = ERR_OPTS.some(o=>o[0]===v)? v : ''; }
   if(p.get('sh')){ shuffle=true; shuffleSeed=(parseInt(p.get('sh'),10)>>>0)||1; }
   if(p.get('p')) page=Math.max(1, parseInt(p.get('p'),10)||1);
 }
@@ -1038,9 +1283,8 @@ function init(){
   // 版本徽章由 APP_VERSION 單一來源渲染；題數用「可見題數」（排除封存卷，旁路④）反填。
   const verEl=document.getElementById('ver');
   verEl.textContent='v'+APP_VERSION;
-  const visN=QS.filter(q=>!vault.isLocked(q)).length;
   verEl.title='題數 '+QS.length;
-  document.getElementById('total').textContent=`共 ${visN} 題`;
+  // #total 交給 paintProg（render 內）統一負責，避免兩個真相來源。
   quizMode = !!ls.get(pkey('quiz'));
   paintAcct();
   loadURL(); paintMode(); buildFilters(); render();
