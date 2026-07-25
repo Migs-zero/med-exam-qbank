@@ -210,10 +210,10 @@
    <div class="pager" id="pager"></div>
  </main>
 </div>
-<div id="ver" title="題數 3800">v1.10.0</div>
+<div id="ver" title="題數 3800">v1.11.0</div>
 <script>
 let QS = [];
-const APP_VERSION = '1.10.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
+const APP_VERSION = '1.11.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
 const TAG_ORDER = ["年份", "考次", "節", "科目", "系統", "主題"];
 const FILTER_ORDER = ["年份", "考次", "節", "科目", "系統"];
 const PAGE_SIZE = 20;
@@ -793,13 +793,21 @@ function buildFilters(){
     lab.appendChild(rb); lab.appendChild(document.createTextNode(v)); box.appendChild(lab);
   });
 
-  mk('出題順序', ['隨機出題'], v=>{
+  mk('出題順序', ['隨機出題','打亂選項順序'], v=>{
     const id='sh-'+(n++);
     const lab=document.createElement('label'); lab.className='f'; lab.htmlFor=id;
-    lab.title='取消再勾選一次可重新洗牌';
-    const cb=document.createElement('input'); cb.type='checkbox'; cb.id=id; cb.checked=shuffle;
-    cb.onchange=()=>{shuffle=cb.checked; if(shuffle) shuffleSeed=newSeed();
-                     focusQid=null; page=1; render();};
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.id=id;
+    if(v==='隨機出題'){
+      lab.title='取消再勾選一次可重新洗牌';
+      cb.checked=shuffle;
+      cb.onchange=()=>{shuffle=cb.checked; if(shuffle) shuffleSeed=newSeed();
+                       focusQid=null; page=1; render();};
+    }else{
+      lab.title='打亂每題的選項排列，破解「記得答案在 C」的位置記憶；取消再勾選可重新洗牌';
+      cb.checked=optShuffle;
+      cb.onchange=()=>{optShuffle=cb.checked; if(optShuffle) optSeed=newSeed();
+                       focusQid=null; page=1; render();};
+    }
     lab.appendChild(cb); lab.appendChild(document.createTextNode(v)); box.appendChild(lab);
   });
 
@@ -829,7 +837,7 @@ function buildFilters(){
   b.style.marginTop='12px';
   b.onclick=()=>{
     FILTER_ORDER.forEach(t=>sel[t].clear());
-    statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
+    statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; optShuffle=false; focusQid=null;
     reviewSet=null;                     // 清除篩選＝一併離開今日複習模式
     document.getElementById('search').value='';
     buildFilters(); page=1; render();
@@ -980,6 +988,30 @@ function matches(q, kws){
 // 每次重新勾選「隨機出題」才換 seed。
 let shuffleSeed = 1;
 const newSeed = ()=> (Date.now() ^ (Math.random()*0x100000000))>>>0 || 1;
+
+// ---- G. 選項順序隨機化 ----
+// 為什麼：「記得答案是 C」和「說得出為什麼是 C」是兩個不同的記憶系統，刷熟的往往只是位置記憶。
+// 打亂選項排列讓位置記憶立刻失效，被迫重讀選項內容。
+// 鐵則：原始 A/B/C/D 是唯一真相，只有顯示層重新標號；答案文字、opt_images、h[].p 全部依原始字母。
+// 種子 = optSeed + qid（同一 seed 下重整/分享都重現同一順序，延續 seeded() 的哲學）。
+let optShuffle=false, optSeed=1;
+function optPermFor(q){
+  if(!optShuffle) return null;
+  // 只打亂「四個純文字選項、無圖、無空選項」的標準題（占題庫 99%+）。含圖題與缺選項題維持原序，
+  // 避開圖片重映射與空位標號的邊界風險——破解位置記憶的目標對這些題本就無關緊要。
+  if(Object.keys(q.opt_images||{}).length) return null;
+  const letters=['A','B','C','D'];
+  if(!letters.every(L=>(q['opt_'+L.toLowerCase()]||'').trim())) return null;
+  // 以 optSeed 混入 qid 當種子，Fisher-Yates 洗牌（確定性：同 seed 同 qid 永遠同結果）。
+  let h=(optSeed>>>0), str=qid(q);
+  for(let i=0;i<str.length;i++) h=Math.imul(h ^ str.charCodeAt(i), 2654435761)>>>0;
+  const arr=letters.slice();
+  for(let i=arr.length-1;i>0;i--){
+    h^=h>>>16; h=Math.imul(h,2246822507)>>>0; h^=h>>>13; h=Math.imul(h,3266489909)>>>0; h=(h^(h>>>16))>>>0;
+    const j=h%(i+1), t=arr[i]; arr[i]=arr[j]; arr[j]=t;
+  }
+  return arr;   // arr[顯示位置] = 原始字母
+}
 function seeded(arr){
   return arr.map(q=>{
     // 舊版 h=h*31+charCode 沒有雪崩效應：qid 只有尾端題號不同，hash 就只差 1，
@@ -998,13 +1030,17 @@ function seeded(arr){
 // 未來 G(選項隨機化) 也只改這裡。三個正解判斷全部 && show —— 未揭曉一律 false，
 // correct/alsopass/tick 不進 DOM（回歸#1 命脈，單讀此函式即可證明）。
 // pick＝使用者選的原始字母，只標「你選的」(.chosen/.you 用中性色)，與正解正交、絕不含正解。
-function optionsHTML(q, show, pick){
+function optionsHTML(q, show, pick, perm){
   const ans=q.answer||''; let raw=q.answer_raw||''; if(!ans.includes(raw)) raw='';
   const allPass=ans.length===4, oi=q.opt_images||{};
   const clickable = quizMode && !show;   // 測驗模式未揭曉才可點作答
-  return ['A','B','C','D'].map(L=>{
+  const DL=['A','B','C','D'];
+  const order = perm || DL;              // order[i]=原始字母；perm 存在時順序被打亂
+  return order.map((L, i)=>{
     const v=q['opt_'+L.toLowerCase()], pics=oi[L]||[];
     if(v==null && !pics.length) return '';
+    const disp=DL[i];                    // 顯示字母＝當前位置；data-opt 與判定一律用原始字母 L
+    // 三個正解判斷全部 && show 且依原始字母——與有沒有打亂順序無關，答案隔離不受影響（回歸#1）。
     const isOrig = show && allPass && raw.includes(L);
     const isRaw  = show && !allPass && (raw? raw.includes(L) : ans.includes(L));
     const isAlso = show && !allPass && !isRaw && ans.includes(L);
@@ -1016,10 +1052,10 @@ function optionsHTML(q, show, pick){
     const attr = clickable ? ` role="button" tabindex="0" data-opt="${L}"` : '';
     if(pics.length){
       const imgs=pics.map(p=>`<img class="optimg" src="${esc(p)}" loading="lazy"
-                                alt="第${q.qnum}題選項${L}">`).join('');
-      return `<div class="opt${cls}"${attr}>${L}.${tick}${you}${imgs}</div>`;
+                                alt="第${q.qnum}題選項${disp}">`).join('');
+      return `<div class="opt${cls}"${attr}>${disp}.${tick}${you}${imgs}</div>`;
     }
-    return `<div class="opt${cls}"${attr}>${L}. ${esc(v)}${tick}${you}</div>`;
+    return `<div class="opt${cls}"${attr}>${disp}. ${esc(v)}${tick}${you}</div>`;
   }).join('');
 }
 
@@ -1036,12 +1072,17 @@ function cardHTML(q){
   // 使用者選的原始字母：待信心取 picked、已揭曉取 h 末筆 p（供標「你選的」）。
   const lastH = (p.h&&p.h.length)? p.h[p.h.length-1] : null;
   const pick = awaiting ? picked.get(id) : (show && lastH ? lastH.p : null);
-  const opts = optionsHTML(q, show, pick);
+  // G. 選項若打亂，答案文字要跟著映射到顯示字母（原答案 B 被排到第 3 個 → 顯示「答案：C」）。
+  const perm = optPermFor(q);
+  const dmap = perm ? Object.fromEntries(perm.map((L,i)=>[L, ['A','B','C','D'][i]])) : null;
+  const dL = L => dmap? (dmap[L]||L) : L;                 // 原始字母 → 顯示字母
+  const dS = str => [...(str||'')].map(dL).join('');      // 整串映射（送分題多字母也要）
+  const opts = optionsHTML(q, show, pick, perm);
   const ansText = !show ? ''
     : allPass ? `<span class="allpass">本題一律給分</span>　四個選項均得分，無標準答案可背`
-                + (raw?`<br><span class="sub">（原公告答案為 ${esc(raw)}，本題後經更正為一律給分，僅供參考）</span>`:'')
-    : corrected ? `答案：${esc(raw)}　<span class="allpass">本題經更正，${esc(also.join('、'))} 亦給分</span>`
-    : `答案：${esc(ans||'—')}`;
+                + (raw?`<br><span class="sub">（原公告答案為 ${esc(dS(raw))}，本題後經更正為一律給分，僅供參考）</span>`:'')
+    : corrected ? `答案：${esc(dS(raw))}　<span class="allpass">本題經更正，${esc(also.map(dL).join('、'))} 亦給分</span>`
+    : `答案：${esc(dS(ans)||'—')}`;
   const blank = ['a','b','c','d'].every(k=>!(q['opt_'+k]||'').trim())
                 && !Object.keys(oi).length;
   const warn = blank && !(q.images||[]).length
@@ -1445,6 +1486,7 @@ function paintFiltBtn(){
   if(statusFilter!=='全部') n++;
   if(typeFilter!=='全部') n++;
   if(shuffle) n++;
+  if(optShuffle) n++;
   if(errFilter) n++;
   filtBtn.textContent = n? `☰ 篩選 (${n})` : '☰ 篩選';
   filtBtn.classList.toggle('on', n>0);
@@ -1483,6 +1525,7 @@ function syncURL(){
     if(typeFilter!=='全部') p.set('ty', typeFilter);
     if(errFilter) p.set('ec', errFilter);
     if(shuffle) p.set('sh', shuffleSeed);   // 帶 seed，分享出去的隨機順序才重現得了
+    if(optShuffle) p.set('os', optSeed);    // 選項順序 seed，分享/重整都重現同一排列
     if(page>1) p.set('p', page);
   }
   const h=p.toString();
@@ -1496,7 +1539,7 @@ window.addEventListener('hashchange',()=>{
   if(!QS.length) return;                    // 資料未到前的 hash 事件略過，載入後 init 會自癒
   FILTER_ORDER.forEach(t=>sel[t].clear());
   document.getElementById('search').value='';
-  statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
+  statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; optShuffle=false; focusQid=null;
   reviewSet=null;
   page=1; revealed.clear(); picked.clear();
   loadURL(); buildFilters(); render();
@@ -1512,6 +1555,7 @@ function loadURL(){
   // 白名單：#ec=亂值 會濾出 0 筆、且側欄連「全部」都不會選中，使用者完全看不出原因。
   if(p.get('ec')){ const v=p.get('ec'); errFilter = ERR_OPTS.some(o=>o[0]===v)? v : ''; }
   if(p.get('sh')){ shuffle=true; shuffleSeed=(parseInt(p.get('sh'),10)>>>0)||1; }
+  if(p.get('os')){ optShuffle=true; optSeed=(parseInt(p.get('os'),10)>>>0)||1; }
   if(p.get('p')) page=Math.max(1, parseInt(p.get('p'),10)||1);
 }
 
