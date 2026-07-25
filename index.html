@@ -131,6 +131,13 @@
  .opt.chosen{background:var(--chip);border-radius:8px}
  .you{color:var(--muted);font-size:12px}
  /* D 信心列 / E 錯題分類列：內容不含正解 */
+ /* 單元進度表：橫向可捲，手機上不會把版面撐爆 */
+ #unitbody{overflow-x:auto}
+ .ustat{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:4px}
+ .ustat th,.ustat td{padding:4px 6px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+ .ustat th{color:var(--muted);font-weight:400}
+ .ustat td:nth-child(2),.ustat td:nth-child(3),.ustat td:nth-child(4){text-align:right}
+ .ustat button{padding:3px 8px;min-height:0;font-size:12px}
  .confbar,.errbar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0;padding:8px 10px;
    background:var(--chip);border-radius:8px}
  .confbar .confq,.errbar .confq{font-size:13px;color:var(--chipfg);margin-right:2px}
@@ -166,6 +173,7 @@
    <label class="skip" for="acct">切換帳號</label>
    <select id="acct" aria-label="切換帳號" title="每個帳號的作答紀錄分開存放"></select>
    <button id="filtbtn" aria-expanded="false" aria-controls="filters">☰ 篩選</button>
+   <button id="reviewbtn" title="今天到期、該複習的題目">今日複習</button>
    <button id="mode" title="測驗模式會先隱藏答案">模式</button>
    <button id="theme" title="切換深色／淺色">🌓</button>
  </div>
@@ -194,14 +202,18 @@
        （<span class="s">65 題部分加列給分、39 題一律給分</span>），
        可用左側「題目類型」單獨篩出來看。</p>
    </details>
+   <details class="legend" id="unitstats">
+    <summary>單元進度（各科目／系統刷到哪、錯在哪）</summary>
+    <div id="unitbody"></div>
+   </details>
    <div id="list"></div>
    <div class="pager" id="pager"></div>
  </main>
 </div>
-<div id="ver" title="題數 3800">v1.9.1</div>
+<div id="ver" title="題數 3800">v1.10.0</div>
 <script>
 let QS = [];
-const APP_VERSION = '1.9.1';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
+const APP_VERSION = '1.10.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
 const TAG_ORDER = ["年份", "考次", "節", "科目", "系統", "主題"];
 const FILTER_ORDER = ["年份", "考次", "節", "科目", "系統"];
 const PAGE_SIZE = 20;
@@ -307,6 +319,7 @@ function paintAcct(){
 function switchProfile(id){
   cur=id; saveProfiles(); loadProg(); vault.load();   // vault 是每帳號，換帳號必須重載
   quizMode = !!ls.get(pkey('quiz')); examMode=false;  // 切帳號離開評估模式
+  reviewSet=null;                                     // 今日複習清單是每帳號的，換帳號必須離開
   revealed.clear(); picked.clear(); paintMode(); paintAcct(); render();
 }
 
@@ -400,6 +413,93 @@ function restoreSnapshot(key){
     del.forEach(k=>ls.del(k)); }catch(e){}
   for(const k in snap.data) ls.set(k, snap.data[k]);
   return true;
+}
+
+// ===== H. 間隔複習排程 =====
+// 為什麼不是純 SM-2：SM-2 是為「無限期記憶保持」設計的，本情境有硬截止日（考試）。
+// 任何被排到考試之後的複習等於沒排，所以所有到期日一律 clamp 在考前三天，
+// 那三天留給使用者複習自己的筆記，不再產生新到期。
+const DAY=864e5;
+const DEFAULT_EXAM_DATE='2027-07-15';   // 只是預設值，使用者可在側欄「複習設定」自行改（存在自己的帳號下）
+const DEFAULT_DAILY_CAP=40;
+function examDateMs(){
+  const v=ls.get(pkey('examdate'))||DEFAULT_EXAM_DATE;
+  const t=Date.parse(v+'T00:00:00');
+  return isNaN(t)? Date.parse(DEFAULT_EXAM_DATE+'T00:00:00') : t;
+}
+const schedCap = ()=> examDateMs() - 3*DAY;   // 考前三天不再產生新到期
+function dailyCap(){
+  const v=parseInt(ls.get(pkey('dailycap'))||'',10);
+  return (v>0 && v<=500)? v : DEFAULT_DAILY_CAP;   // 每日上限，避免某天累積 300 題直接放棄
+}
+
+// 依這次作答結果更新排程。r/c 取自剛 append 的那筆歷史；沒有信心資料時視為 c=1（中性）。
+function schedule(p, q, r, c){
+  if((q.answer||'').length===4) return;          // 一律給分題不排複習（沒有該背的答案）
+  if(p.e==='obscure'){ delete p.s; return; }     // 題目太偏：認賠，排除於複習之外
+  const s = p.s || (p.s={ivl:0, ef:2.5, reps:0, lapses:0, due:null, recheck:null, leech:0});
+  const now=Date.now();
+  // 高信心錯誤的延遲回訪一旦到期、且這次正在作答它，就算「已回訪」→ 清掉 recheck，
+  // 否則它會永遠 <= now、每次 render 都被排進今日複習，永遠清不掉。
+  if(s.recheck!=null && s.recheck<=now) s.recheck=null;
+  const guessed = (r==='o' && c===0);            // 猜對＝真實狀態與答錯相同，排程上視同答錯
+  if(r==='x' || guessed){
+    s.reps=0; s.lapses=(s.lapses||0)+1;
+    s.ivl = guessed? 2 : 1;
+    // 高信心錯誤：研究顯示回饋後特別容易被更正，但延遲一週後會部分回歸原本的錯誤答案。
+    // 所以除了短期重測，另外強制安排一次約 10 天後的延遲回訪，確認錯誤沒有復發。
+    if(r==='x' && c===2) s.recheck = now + 10*DAY;
+  }else{
+    s.reps=(s.reps||0)+1;
+    const mult = (c===2)? 2.3 : 1.6, floor=(c===2)? 5 : 3;
+    let ivl = Math.max(floor, (s.ivl||1)*mult);
+    if(p.e==='careless') ivl*=0.7;               // 看錯題目：知識其實會，要練的是習慣 → 間隔打七折
+    s.ivl = Math.round(ivl);
+  }
+  // leech：同一題重複錯 5 次以上，繼續重複複習已經無效，停止自動排程並在卡片上提示換方法。
+  if((s.lapses||0)>=5){ s.due=null; s.leech=1; return; }
+  s.leech=0;
+  // clamp 在考前三天；但若考試日期已過（設錯或過期），至少維持在「今天」，
+  // 不要顯示成過去的日期、也避免 due 落在很久以前造成永遠到期。
+  const cap=Math.max(now, schedCap());
+  s.due = Math.min(now + s.ivl*DAY, cap);
+  if(s.recheck) s.recheck = Math.min(s.recheck, cap);
+}
+
+// 今日到期清單（含高信心錯誤的延遲回訪），依到期時間排序後套每日上限。
+function dueQids(){
+  const now=Date.now(), out=[];
+  QS.forEach(q=>{
+    if(vault.isLocked(q)) return;
+    const p=prog[qid(q)]; if(!p || !p.s || p.s.leech) return;
+    const due=p.s.due, rc=p.s.recheck;
+    const t = (due!=null && due<=now) ? due
+            : ((rc!=null && rc<=now) ? rc : null);
+    if(t!=null) out.push([t, qid(q)]);
+  });
+  out.sort((a,b)=>a[0]-b[0]);
+  return out.slice(0, dailyCap()).map(x=>x[1]);
+}
+// 今日複習模式：reviewSet 非 null 時，matches() 只放行這批 qid。
+let reviewSet = null;
+function enterReview(){
+  const ids=dueQids();
+  if(!ids.length){ toast('今天沒有到期的複習題。先去刷新題，作答後系統會自動排出複習時間。'); return; }
+  reviewSet=new Set(ids);
+  FILTER_ORDER.forEach(t=>sel[t].clear());
+  statusFilter='全部'; errFilter=''; typeFilter='全部'; focusQid=null; shuffle=false; page=1;
+  document.getElementById('search').value='';
+  if(!quizMode){ quizMode=true; ls.set(pkey('quiz'),'1'); paintMode(); }  // 複習一律走測驗模式
+  revealed.clear(); picked.clear();
+  buildFilters(); render(); window.scrollTo({top:0,behavior:'smooth'});
+  toast(`今日複習 ${ids.length} 題，已進入測驗模式。`);
+}
+function exitReview(){ reviewSet=null; page=1; buildFilters(); render(); }
+function paintReviewBtn(){
+  const b=document.getElementById('reviewbtn'); if(!b) return;
+  const n=dueQids().length;
+  b.textContent = reviewSet? '離開複習' : (n? `今日複習 (${n})` : '今日複習');
+  b.classList.toggle('on', !!reviewSet);
 }
 
 // ===== B. 封存卷（Holdout）模組 =====
@@ -730,6 +830,7 @@ function buildFilters(){
   b.onclick=()=>{
     FILTER_ORDER.forEach(t=>sel[t].clear());
     statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
+    reviewSet=null;                     // 清除篩選＝一併離開今日複習模式
     document.getElementById('search').value='';
     buildFilters(); page=1; render();
   };
@@ -788,6 +889,37 @@ function buildFilters(){
     box.appendChild(det);
   }
 
+  // ---- H. 複習設定：考試日期與每日上限。日期不寫死在程式裡，因為這個網站要分享給同學，
+  // 每個人的考期可能不同；存在自己的帳號下，預設值只是佔位。
+  const rsd=document.createElement('details'); rsd.style.marginTop='10px';
+  const rss=document.createElement('summary');
+  rss.style.cssText='cursor:pointer;color:var(--accent);font-size:13px';
+  rss.textContent='複習設定（考試日期／每日題數）';
+  rsd.appendChild(rss);
+  const rsh=document.createElement('p'); rsh.className='prog'; rsh.style.margin='6px 0';
+  rsh.textContent='所有複習時間都會被壓在考前三天以內——排到考後的複習等於沒排。';
+  rsd.appendChild(rsh);
+  const mkIn=(label, val, on)=>{
+    const w=document.createElement('label');
+    w.style.cssText='display:flex;align-items:center;gap:6px;font-size:13px;padding:4px 0';
+    w.appendChild(document.createTextNode(label));
+    const i=document.createElement('input'); i.value=val;
+    i.style.cssText='flex:1;min-width:0;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);font-size:14px';
+    i.onchange=()=>on(i.value.trim());
+    w.appendChild(i); rsd.appendChild(w);
+  };
+  mkIn('考試日期', ls.get(pkey('examdate'))||DEFAULT_EXAM_DATE, v=>{
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(v) || isNaN(Date.parse(v+'T00:00:00'))){
+      toast('日期格式要像 2027-07-15。'); return; }
+    ls.set(pkey('examdate'), v); toast('考試日期已更新，之後的複習排程會依此計算。'); render();
+  });
+  mkIn('每日複習上限', String(dailyCap()), v=>{
+    const n=parseInt(v,10);
+    if(!(n>0 && n<=500)){ toast('請輸入 1～500 之間的數字。'); return; }
+    ls.set(pkey('dailycap'), String(n)); toast(`每日複習上限已設為 ${n} 題。`); render();
+  });
+  box.appendChild(rsd);
+
   // ---- A. 資料備份：很少用但很重要，收在側欄最底下的摺疊區，不佔主畫面版面。
   // 真正該備份的時機另有頁頂提醒橫幅（>30天/新增>300題/從未備份>50題）會主動跳出來帶「立即匯出備份」。
   const bkd=document.createElement('details'); bkd.style.marginTop='12px';
@@ -810,6 +942,8 @@ function matches(q, kws){
   // B. 封存卷守門：務必在最前面（不是 UI 過濾）。搜尋/隨機/狀態篩選全走這裡，
   // 一行同時擋掉旁路①搜尋②隨機③④進清單被計數。examMode（模擬考模式，J）時才放行。
   if(vault.isLocked(q) && !examMode) return false;
+  // H. 今日複習模式：只放行到期的那批題（已套每日上限）。
+  if(reviewSet && !reviewSet.has(qid(q))) return false;
   if(focusQid) return qid(q)===focusQid;
   for(const t of FILTER_ORDER){
     if(sel[t].size){
@@ -928,6 +1062,16 @@ function cardHTML(q){
       + `<button data-conf="1" type="button">猶豫</button>`
       + `<button data-conf="0" type="button">用猜的</button></div>`
     : '';
+  // H. 排程資訊：下次複習時間 / leech 警告。不含正解，但仍等揭曉後才顯示以免干擾作答。
+  const sc=p.s;
+  const schedBar = (show && sc)
+    ? (sc.leech
+        ? `<div class="errbar"><span class="confq">⚠ 這題你已經錯 ${sc.lapses} 次。`
+          + `重複複習對它已經無效——請回去讀該章節或做對照表換個方式學。已暫停自動排入複習。</span></div>`
+        : (sc.due? `<div class="prog" style="margin:6px 0">下次複習：${new Date(sc.due).toLocaleDateString('zh-Hant')}`
+            + (sc.recheck? `　（另安排 ${new Date(sc.recheck).toLocaleDateString('zh-Hant')} 延遲回訪，確認高信心錯誤沒復發）`:'')
+            + `</div>` : ''))
+    : '';
   // E. 錯題五分類：已揭曉且答錯才顯示（讀書手動標錯 / 測驗判錯皆適用），可改可清。
   const errBar = (show && p.r==='x')
     ? `<div class="errbar"><span class="confq">這題為什麼錯？</span>`
@@ -941,6 +1085,7 @@ function cardHTML(q){
     : `${quizMode&&!show?`<button data-act="show">顯示答案（放棄作答）</button>`:''}
       ${((!quizMode||show) && !allPass)?`<button class="ox o${p.r==='o'?' on':''}" data-act="o">答對</button>
       <button class="ox x${p.r==='x'?' on':''}" data-act="x">答錯</button>`:''}
+      ${(quizMode && show)?`<button data-act="redo" title="把這題變回未作答，重新練一次">再作答一次</button>`:''}
       <button class="fav${p.f?' on':''}" data-act="f">★ 收藏</button>
       <button data-act="link">複製本題連結</button>`;
   return `<div class="q${show?' reveal':''}${awaiting?' awaiting':''}" data-id="${esc(id)}">
@@ -949,7 +1094,7 @@ function cardHTML(q){
       ${p.r==='x'?'<span style="color:var(--wrong)">答錯</span>':''}
       ${p.f?'<span style="color:var(--star)">★收藏</span>':''}</div>
     <div class="stem">${esc(q.stem)}</div>${warn}${imgs}${opts}
-    <div class="ans">${ansText}</div>${confBar}${errBar}
+    <div class="ans">${ansText}</div>${confBar}${schedBar}${errBar}
     <div class="acts">${actsInner}</div>
     <div>${chips}</div></div>`;
 }
@@ -998,6 +1143,8 @@ function render(){
            inputmode="numeric" aria-label="跳至第幾頁">` : '';
 
   paintProg();
+  paintReviewBtn();
+  paintUnitStats();
   paintFiltBtn();
   syncURL();
 }
@@ -1019,6 +1166,49 @@ function paintProg(){
   // 否則 #total 只在 init 設過一次，鎖了考卷數字卻不動（會讓人以為沒生效）。
   document.getElementById('total').textContent=`共 ${visAll.size} 題`;
 }
+
+// ---- 單元進度：各科目／系統刷到哪、錯在哪。這是「單元刷題」的儀表板。----
+// 只算「可見且納入統計」的題（排除封存卷與一律給分題），與頂部進度列的分母一致。
+function unitStats(dim){
+  const m={};
+  QS.forEach(q=>{
+    if(vault.isLocked(q)) return;
+    if((q.answer||'').length===4) return;
+    const p=prog[qid(q)];
+    (q.tags&&q.tags[dim]||[]).forEach(v=>{
+      const st=m[v]||(m[v]={total:0,done:0,wrong:0,err:{}});
+      st.total++;
+      if(p&&p.r){ st.done++;
+        if(p.r==='x'){ st.wrong++; if(p.e) st.err[p.e]=(st.err[p.e]||0)+1; } }
+    });
+  });
+  return m;
+}
+const ERR_NAME=Object.fromEntries(ERR_OPTS);
+function unitRows(dim){
+  const m=unitStats(dim);
+  const keys=Object.keys(m).sort((a,b)=>m[b].total-m[a].total);
+  if(!keys.length) return '<p class="prog">（沒有可統計的題目）</p>';
+  const unitWord = dim==='科目' ? '科' : '系統';
+  return `<table class="ustat"><thead><tr><th>${esc(dim)}</th><th>已答</th><th>正確率</th>`
+    + `<th>錯</th><th>最常見錯因</th><th></th></tr></thead><tbody>`
+    + keys.map(k=>{
+      const st=m[k];
+      const acc = st.done? Math.round((st.done-st.wrong)/st.done*100)+'%' : '—';
+      const top = Object.keys(st.err).sort((a,b)=>st.err[b]-st.err[a])[0];
+      return `<tr><td>${esc(k)}</td><td>${st.done}／${st.total}</td><td>${acc}</td><td>${st.wrong}</td>`
+        + `<td>${top? esc(ERR_NAME[top])+' '+st.err[top] : '—'}</td>`
+        + `<td><button data-unit="${esc(dim)}" data-val="${esc(k)}" type="button">只看這${unitWord}</button></td></tr>`;
+    }).join('') + '</tbody></table>';
+}
+function paintUnitStats(){
+  const el=document.getElementById('unitstats');
+  if(!el || !el.open) return;   // 收起時不計算，避免每次 render 白跑 3800 題
+  document.getElementById('unitbody').innerHTML =
+    '<h4 style="margin:10px 0 4px;font-size:13px">依科目</h4>' + unitRows('科目')
+    + '<h4 style="margin:14px 0 4px;font-size:13px">依系統</h4>' + unitRows('系統');
+}
+document.getElementById('unitstats').addEventListener('toggle', paintUnitStats);
 
 // 只重畫單一張卡片。整份 render() 會重寫 list.innerHTML，把焦點丟回 <body>，
 // 鍵盤／讀屏使用者每標記一題就得從頭 Tab 回來。
@@ -1045,6 +1235,7 @@ function finalizeAnswer(id, c){
     const r = ans.includes(L) ? 'o' : 'x';   // 系統判：ans 含該字母即對（送分題任一加列選項算對）
     p.r=r;
     p.h.push({t:Date.now(), r, c, p:L});      // 事件流 t/r/c/實際選項 齊全
+    schedule(p, q, r, c);                     // H：依這次結果更新下次複習時間
   }
   saveProg();
   revealed.add(id); picked.delete(id);        // 判完才揭曉：正解此刻才進 DOM
@@ -1073,7 +1264,11 @@ document.getElementById('list').addEventListener('click', e=>{
   // E. 錯題分類（可清除）。
   const ek=e.target.closest('button[data-err]');
   if(ek){ const id2=ek.closest('.q').dataset.id, p2=prog[id2];
-    if(p2){ if(ek.dataset.err) p2.e=ek.dataset.err; else delete p2.e; saveProg(); }
+    if(p2){ if(ek.dataset.err) p2.e=ek.dataset.err; else delete p2.e;
+      // E×H：標成「題目太偏」＝認賠，立刻移出複習排程（規格 E）。
+      // careless 的七折間隔則在下一次作答時才套用，避免重複套用而不斷縮短。
+      if(p2.e==='obscure') delete p2.s;
+      saveProg(); }
     if(errFilter) render(); else repaintCard(id2);
     return; }
 
@@ -1085,6 +1280,15 @@ document.getElementById('list').addEventListener('click', e=>{
       setTimeout(()=>btn.textContent='複製本題連結',1500);},()=>{prompt('複製此連結：',u);});
     return;
   }
+  if(act==='redo'){
+    // 測驗模式同一題揭曉後，原本同一次瀏覽就再也不能作答（revealed 只在切模式時清），
+    // 「單元反覆刷」會整個卡住。這裡把它變回未揭曉：歷史 h[] 完全不動（append-only），
+    // 再答一次會再累積一筆——這正是「同一題連續練三次」要的效果。
+    revealed.delete(id); picked.delete(id); justAnswered.add(id);
+    const nc0=repaintCard(id);
+    if(nc0){ const o=nc0.querySelector('.opt[data-opt]'); if(o) o.focus(); }
+    return;
+  }
   if(act==='show'){
     // 測驗模式下正解根本沒進 DOM，所以不能只加 class，必須重畫這張卡
     revealed.add(id);
@@ -1094,7 +1298,9 @@ document.getElementById('list').addEventListener('click', e=>{
     else{
       const prev=p.r; p.r=(prev===act)?null:act;
       // 只有「設成 o/x」才算一次作答事件 → append h（讀書/手動標記無 c/p）。toggle off 不記。
-      if(p.r) p.h.push({t:Date.now(), r:p.r});
+      if(p.r){ p.h.push({t:Date.now(), r:p.r});
+        // H：手動標記沒有信心資料，排程器依規格視為 c=1（中性）。
+        const qq=QS.find(x=>qid(x)===id); if(qq) schedule(p, qq, p.r, 1); }
     }
     // append-only：只有 r/f/h 全空才刪，避免 toggle off 抹掉永久歷史（C 的鐵則）。
     if(!p.r && !p.f && !(p.h&&p.h.length)) delete prog[id];
@@ -1155,6 +1361,19 @@ document.getElementById('bk-file').addEventListener('change', e=>{
 
 // ---- A/B 共用委派：備份提醒的「立即匯出」、匯入「還原」、封存卷「開封」與提問卡按鈕 ----
 document.addEventListener('click', e=>{
+  // 單元進度表的「只看這科／只看這系統」：一鍵把篩選切到該單元，單元刷題的主要入口。
+  const ub=e.target.closest('[data-unit]');
+  if(ub){
+    const dim=ub.dataset.unit, val=ub.dataset.val;
+    FILTER_ORDER.forEach(t=>sel[t].clear());
+    sel[dim].add(val);
+    statusFilter='全部'; errFilter=''; typeFilter='全部'; focusQid=null; page=1;
+    document.getElementById('search').value='';
+    buildFilters(); render();
+    window.scrollTo({top:0,behavior:'smooth'});
+    toast(`已篩出「${val}」，共 ${QS.filter(q=>matches(q,[])).length} 題。`);
+    return;
+  }
   if(e.target.closest('[data-bkexp]')){ backup.export(); return; }
   if(e.target.closest('[data-bkimp]')){ document.getElementById('bk-file').click(); return; }
   if(e.target.closest('[data-undo]')){
@@ -1201,6 +1420,9 @@ let t=null;
 document.getElementById('search').addEventListener('input',()=>{
   clearTimeout(t); t=setTimeout(()=>{page=1; focusQid=null; render();},200);
 });
+
+// ---- H. 今日複習入口 ----
+document.getElementById('reviewbtn').onclick=()=>{ reviewSet? exitReview() : enterReview(); };
 
 // ---- 模式與主題 ----
 const modeBtn=document.getElementById('mode');
@@ -1275,6 +1497,7 @@ window.addEventListener('hashchange',()=>{
   FILTER_ORDER.forEach(t=>sel[t].clear());
   document.getElementById('search').value='';
   statusFilter='全部'; typeFilter='全部'; errFilter=''; shuffle=false; focusQid=null;
+  reviewSet=null;
   page=1; revealed.clear(); picked.clear();
   loadURL(); buildFilters(); render();
 });
