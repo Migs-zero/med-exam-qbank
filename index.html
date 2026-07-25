@@ -130,6 +130,16 @@
  /* .chosen/.you 只標「你選的」，一律中性色，絕不用 --ans/--star，與正解視覺正交（回歸#1）*/
  .opt.chosen{background:var(--chip);border-radius:8px}
  .you{color:var(--muted);font-size:12px}
+ /* F. 訂正筆記 */
+ details.note{margin:8px 0 2px}
+ details.note>summary{cursor:pointer;color:var(--accent);font-size:13px;list-style:none}
+ details.note>summary::-webkit-details-marker{display:none}
+ .noteview{background:var(--ansbg);border:1px solid var(--line);border-radius:8px;
+   padding:8px 10px;margin:6px 0;font-size:14px;line-height:1.7;white-space:normal}
+ .noteview ul{margin:4px 0;padding-left:20px}
+ .noteedit{width:100%;box-sizing:border-box;margin:4px 0;padding:8px;border:1px solid var(--line);
+   border-radius:8px;background:var(--card);color:var(--fg);font-size:14px;line-height:1.6;
+   font-family:inherit;resize:vertical}
  /* D 信心列 / E 錯題分類列：內容不含正解 */
  /* 單元進度表：橫向可捲，手機上不會把版面撐爆 */
  #unitbody{overflow-x:auto}
@@ -210,10 +220,10 @@
    <div class="pager" id="pager"></div>
  </main>
 </div>
-<div id="ver" title="題數 3800">v1.11.0</div>
+<div id="ver" title="題數 3800">v1.12.0</div>
 <script>
 let QS = [];
-const APP_VERSION = '1.11.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
+const APP_VERSION = '1.12.0';   // 版本單一來源：升版時同步改此值與 #ver 徽章；fetch 的 ?v= 取用
 const TAG_ORDER = ["年份", "考次", "節", "科目", "系統", "主題"];
 const FILTER_ORDER = ["年份", "考次", "節", "科目", "系統"];
 const PAGE_SIZE = 20;
@@ -278,7 +288,48 @@ function loadProg(){
   migrateProg();   // 讀舊→原地升 v2（冪等；無 v1 條目時什麼都不做）。init/switchProfile/匯入後都走這條
 }
 const saveProg = ()=>{ if(!ls.set(pkey('prog'), JSON.stringify(prog)))
-  toast('⚠ 作答未能存入（瀏覽器儲存空間可能已滿），請盡快「匯出備份」再清理空間。'); };
+  toast('⚠ 作答未能存入（瀏覽器儲存空間可能已滿），請盡快「匯出備份」再清理空間。');
+  else checkQuota(); };
+
+// ---- 規格§6：localStorage 配額監控 ----
+// 一般瀏覽器上限約 5MB。作答歷史 + 筆記累積可能逼近，且既有 ls.set 會靜默失敗，
+// 使用者不會知道紀錄沒存進去。這裡在每次 saveProg 後估算用量，超標主動示警。
+const NOTE_MAX=2000;          // 單題筆記字數上限（規格 F）
+const QUOTA_WARN=3e6, QUOTA_BLOCK=4.5e6;
+function lsBytes(){
+  let n=0; try{ for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i);
+    if(k&&k.startsWith(LS)){ n += k.length + (localStorage.getItem(k)||'').length; } } }catch(e){}
+  return n*2;                 // localStorage 以 UTF-16 計，每字元約 2 bytes
+}
+let quotaWarned=false;
+function checkQuota(){
+  const b=lsBytes();
+  if(b>QUOTA_WARN && !quotaWarned){ quotaWarned=true;
+    toast('⚠ 作答資料已用掉不少瀏覽器儲存空間，建議到側欄「資料備份」匯出一份存起來。'); }
+  if(b<=QUOTA_WARN) quotaWarned=false;
+  return b;
+}
+// 極簡 Markdown：只處理 **粗體**、- 清單、換行。用正則不引函式庫（規格 F）。
+// 先跳脫 HTML 再套語法，避免使用者輸入的 < > 破版或注入。
+function mdLite(t){
+  let h=esc(t);
+  const lines=h.split(/\n/);
+  let out=[], inList=false;
+  for(let ln of lines){
+    if(/^\s*[-*]\s+/.test(ln)){
+      if(!inList){ out.push('<ul>'); inList=true; }
+      out.push('<li>'+ln.replace(/^\s*[-*]\s+/,'')+'</li>');
+    }else{
+      if(inList){ out.push('</ul>'); inList=false; }
+      out.push(ln);
+    }
+  }
+  if(inList) out.push('</ul>');
+  h=out.join('\n');
+  h=h.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');   // **粗體**
+  h=h.replace(/\n(?![^<]*<\/(ul|li)>)/g,'<br>');             // 換行（清單內不加 br）
+  return h;
+}
 
 // C. prog schema v1→v2 遷移。v1 只有 {r,f}、無時間；v2 改 append-only 事件流 h[]，
 // 讓 A 的跨裝置合併＝聯集去重，並為間隔複習(H)提供時間戳。
@@ -762,7 +813,7 @@ function buildFilters(){
     items.forEach(onmake);
   };
 
-  mk('作答狀態', ['全部','未作答','答錯','已收藏','猜對的'], v=>{
+  mk('作答狀態', ['全部','未作答','答錯','已收藏','猜對的','有筆記'], v=>{
     const id='st-'+(n++);
     const lab=document.createElement('label'); lab.className='f'; lab.htmlFor=id;
     const rb=document.createElement('input'); rb.type='radio'; rb.name='status'; rb.id=id;
@@ -965,6 +1016,7 @@ function matches(q, kws){
     if(statusFilter==='未作答' && p && p.r) return false;
     if(statusFilter==='答錯'   && !(p && p.r==='x')) return false;
     if(statusFilter==='已收藏' && !(p && p.f)) return false;
+    if(statusFilter==='有筆記' && !(p && p.n)) return false;
     // D 驗收：猜對的題＝r='o' 且「最後一筆有信心的事件」c=0（真實狀態與答錯相同，靠此揪出）。
     // 取最後一筆「有 c」的事件而非單純末筆：揭曉後又手動按一次答對會 append 無 c 的事件，
     // 用末筆會讓這題莫名從清單消失。
@@ -1129,14 +1181,23 @@ function cardHTML(q){
       ${(quizMode && show)?`<button data-act="redo" title="把這題變回未作答，重新練一次">再作答一次</button>`:''}
       <button class="fav${p.f?' on':''}" data-act="f">★ 收藏</button>
       <button data-act="link">複製本題連結</button>`;
+  // F. 個人訂正筆記：可摺疊，失焦自動存 p.n。有內容時預設展開、meta 標 📝。
+  const note=(p.n||'');
+  const noteBar=`<details class="note"${note?' open':''}>`
+    + `<summary>${note?'📝 我的訂正筆記':'＋ 加訂正筆記'}</summary>`
+    + (note? `<div class="noteview">${mdLite(note)}</div>` : '')
+    + `<textarea class="noteedit" data-note maxlength="${NOTE_MAX}" rows="3" `
+    + `placeholder="寫下這題的訂正重點。支援 **粗體**、- 清單、換行。">${esc(note)}</textarea></details>`;
   return `<div class="q${show?' reveal':''}${awaiting?' awaiting':''}" data-id="${esc(id)}">
     <div class="meta"><span>${q.year}年${q.round}・${q.section}・第${q.qnum}題</span>
       ${p.r==='o'?'<span style="color:var(--ans)">已答對</span>':''}
       ${p.r==='x'?'<span style="color:var(--wrong)">答錯</span>':''}
-      ${p.f?'<span style="color:var(--star)">★收藏</span>':''}</div>
+      ${p.f?'<span style="color:var(--star)">★收藏</span>':''}
+      ${note?'<span class="notemark" style="color:var(--accent)">📝筆記</span>':''}</div>
     <div class="stem">${esc(q.stem)}</div>${warn}${imgs}${opts}
     <div class="ans">${ansText}</div>${confBar}${schedBar}${errBar}
     <div class="acts">${actsInner}</div>
+    ${noteBar}
     <div>${chips}</div></div>`;
 }
 
@@ -1354,6 +1415,38 @@ document.getElementById('list').addEventListener('click', e=>{
   if(nc){ const nb=nc.querySelector('button[data-act="'+(act==='show'?'o':act)+'"]');
           if(nb) nb.focus(); }
 });
+// F. 訂正筆記：失焦（blur）自動存。用 focusout 委派（textarea 沒有委派型 blur）。
+document.getElementById('list').addEventListener('focusout', e=>{
+  const ta=e.target.closest && e.target.closest('textarea[data-note]'); if(!ta) return;
+  const card=ta.closest('.q'), id=card.dataset.id;
+  const val=ta.value.slice(0, NOTE_MAX);
+  const p=prog[id];
+  const oldNote=(p&&p.n)||'';
+  if(val===oldNote) return;                       // 沒改就不動
+  // 配額保護：只擋「淨增加」的寫入（縮短/刪除一律放行，讓使用者能清空以騰空間）。
+  if(val.length>oldNote.length && lsBytes()>QUOTA_BLOCK){
+    toast('⚠ 瀏覽器儲存空間快滿了，暫時無法新增更多筆記。請先到側欄「資料備份」匯出，再清理舊資料。');
+    ta.value=oldNote; return;
+  }
+  const pp=ensureEntry(id);
+  if(val) pp.n=val; else delete pp.n;
+  // 清掉空殼：沒有作答/收藏/歷史/筆記就整個刪掉
+  if(!pp.r && !pp.f && !(pp.h&&pp.h.length) && !pp.n) delete prog[id];
+  saveProg();
+  // 只更新這張卡的筆記預覽與 meta 標記（重畫整卡會讓 textarea 失焦跳動，體驗差）
+  const nv=card.querySelector('.noteview');
+  if(val){ if(nv) nv.innerHTML=mdLite(val);
+    else { const d=document.createElement('div'); d.className='noteview'; d.innerHTML=mdLite(val);
+           ta.parentNode.insertBefore(d, ta); }
+  } else if(nv){ nv.remove(); }
+  // meta 的「📝筆記」標記也即時同步（不重畫整卡，避免 textarea 失焦跳動）。
+  const meta=card.querySelector('.meta'); let mk=meta.querySelector('.notemark');
+  if(val && !mk){ mk=document.createElement('span'); mk.className='notemark';
+    mk.style.color='var(--accent)'; mk.textContent='📝筆記'; meta.appendChild(mk); }
+  else if(!val && mk){ mk.remove(); }
+  // 若正在用「有筆記」篩選且這題被清空，下次 render 會移出——這裡不強制重繪避免打斷編輯。
+});
+
 // D. 可點選項的鍵盤操作（Enter/Space 等同點擊）。
 document.getElementById('list').addEventListener('keydown', e=>{
   if(e.key!=='Enter' && e.key!==' ') return;
